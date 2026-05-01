@@ -1,0 +1,9 @@
+streamlit
+anthropic
+python-docx
+reportlab
+requests
+beautifulsoup4
+matplotlib
+Pillow
+pypdf
