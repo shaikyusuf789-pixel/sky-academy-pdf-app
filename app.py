@@ -47,7 +47,7 @@ from docx.oxml import OxmlElement
 # ══════════════════════════════════════════════════════════════
 # CONFIGURATION
 # ══════════════════════════════════════════════════════════════
-PAGEGRID_API_KEY  = "sk-pgrid-bc7765111cae9b0aa9cd62125ff078523667bd377533de3d0396ad2bdda5727b"
+PAGEGRID_API_KEY  = "apikey"
 PAGEGRID_BASE_URL = "https://api.pagegrid.in"
 OUTPUT_FOLDER     = "SKYDocs"
 
