@@ -1,7 +1,8 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║   SKY Academy AI — Professional Document Generator v2       ║
+║   SKY Academy AI — Professional Document Generator v3       ║
 ║   Powered by PageGrid API (https://pagegrid.in)             ║
+║   v3: Chunked large-doc (30+ pages) + 500/503 retry logic   ║
 ╚══════════════════════════════════════════════════════════════╝
 
 pip install streamlit anthropic python-docx reportlab
@@ -11,7 +12,7 @@ streamlit run app.py
 """
 
 import streamlit as st
-import json, os, re, traceback
+import json, os, re, traceback, time
 import requests
 from bs4 import BeautifulSoup
 from datetime import datetime
@@ -50,6 +51,8 @@ from docx.oxml import OxmlElement
 PAGEGRID_API_KEY  = "apikey"
 PAGEGRID_BASE_URL = "https://api.pagegrid.in"
 OUTPUT_FOLDER     = "SKYDocs"
+CHUNK_SIZE        = 5    # pages per AI call for large documents
+MAX_RETRIES       = 4    # retry attempts on 500/503/529/network errors
 
 AVAILABLE_MODELS = {
     "claude-sonnet-4-6": "⚡ Sonnet 4.6 — Fast & Smart",
@@ -234,43 +237,161 @@ def scrape_url(url: str) -> str:
         return f"[URL scrape error: {e}]"
 
 # ══════════════════════════════════════════════════════════════
-# AI CALL
+# AI CALL  ─ with exponential-backoff retry on 500/503/529
 # ══════════════════════════════════════════════════════════════
-def call_ai(user_prompt: str, system: str, model: str, api_key: str) -> Tuple[Optional[dict], str]:
+def call_ai(
+    user_prompt: str,
+    system: str,
+    model: str,
+    api_key: str,
+) -> Tuple[Optional[dict], str]:
+    """
+    Calls the PageGrid / Anthropic API.
+    Retries up to MAX_RETRIES times on transient errors (500, 503, 529,
+    rate-limits, network issues) with exponential back-off.
+    """
     if not api_key or "your-key" in api_key:
         return None, "❌ Add your PageGrid API key in the sidebar."
-    try:
-        client = anthropic.Anthropic(api_key=api_key, base_url=PAGEGRID_BASE_URL)
-        resp = client.messages.create(
-            model=model,
-            max_tokens=8000,
-            system=system,
-            messages=[{"role": "user", "content": user_prompt}],
+
+    last_error = ""
+
+    for attempt in range(MAX_RETRIES):
+        try:
+            client = anthropic.Anthropic(api_key=api_key, base_url=PAGEGRID_BASE_URL)
+            resp = client.messages.create(
+                model=model,
+                max_tokens=8192,
+                system=system,
+                messages=[{"role": "user", "content": user_prompt}],
+            )
+            raw = resp.content[0].text if resp.content else ""
+            raw = re.sub(r"^```[a-z]*\n?", "", raw.strip())
+            raw = re.sub(r"\n?```$",        "", raw.strip())
+            m = re.search(r"\{.*\}", raw, re.DOTALL)
+            if not m:
+                last_error = f"No JSON found in response:\n{raw[:600]}"
+                if attempt < MAX_RETRIES - 1:
+                    time.sleep(3)
+                    continue
+                return None, last_error
+            data = json.loads(m.group())
+            return data, ""
+
+        except json.JSONDecodeError as e:
+            last_error = f"JSON parse error: {e}"
+            if attempt < MAX_RETRIES - 1:
+                time.sleep(3)
+                continue
+            return None, last_error
+
+        except anthropic.AuthenticationError:
+            return None, "❌ 401 — Invalid API key"
+
+        except anthropic.BadRequestError as e:
+            return None, f"❌ 400 — Bad Request: {e}"
+
+        except anthropic.PermissionDeniedError:
+            return None, "❌ 403 — Permission denied for this model"
+
+        except anthropic.RateLimitError:
+            wait = (2 ** attempt) * 6   # 6 s, 12 s, 24 s, 48 s
+            if attempt < MAX_RETRIES - 1:
+                time.sleep(wait)
+                last_error = f"⏳ Rate-limited, retrying in {wait}s… (attempt {attempt+2}/{MAX_RETRIES})"
+                continue
+            return None, "❌ 429 — Rate limited. Please wait a moment and try again."
+
+        except anthropic.APIStatusError as e:
+            # Retry on transient server errors
+            if e.status_code in (500, 503, 529) and attempt < MAX_RETRIES - 1:
+                wait = (2 ** attempt) * 5   # 5 s, 10 s, 20 s, 40 s
+                time.sleep(wait)
+                last_error = (
+                    f"⚠️ Server error {e.status_code}, "
+                    f"retrying in {wait}s… (attempt {attempt+2}/{MAX_RETRIES})"
+                )
+                continue
+            if e.status_code == 402:
+                return None, "❌ 402 — Insufficient credits. Top up at pagegrid.in/dashboard"
+            return None, f"❌ HTTP {e.status_code} — {e}"
+
+        except (requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+                Exception) as e:
+            last_error = f"❌ Network/unknown error: {e}"
+            if attempt < MAX_RETRIES - 1:
+                wait = (2 ** attempt) * 4
+                time.sleep(wait)
+                continue
+            return None, last_error
+
+    return None, last_error or "❌ All retry attempts failed."
+
+# ══════════════════════════════════════════════════════════════
+# CHUNK USER-PROMPT BUILDER  (for large documents)
+# ══════════════════════════════════════════════════════════════
+def build_chunk_user_prompt(
+    topic: str,
+    ref_text: str,
+    total_pages: int,
+    chunk_idx: int,
+    n_chunks: int,
+    chunk_sz: int,
+    page_from: int,
+    page_to: int,
+    medium: str,
+    style: str,
+) -> str:
+    parts = []
+
+    if chunk_idx == 0:
+        parts.append(
+            f"Generate sections {page_from}–{page_to} of a {total_pages}-section study document. "
+            f"This is PART {chunk_idx + 1} of {n_chunks}. "
+            f"Include the document title, subtitle, and intro fields."
         )
-        raw = resp.content[0].text if resp.content else ""
-        raw = re.sub(r"^```[a-z]*\n?", "", raw.strip())
-        raw = re.sub(r"\n?```$", "", raw.strip())
-        m = re.search(r"\{.*\}", raw, re.DOTALL)
-        if not m:
-            return None, f"No JSON in response:\n{raw[:600]}"
-        data = json.loads(m.group())
-        return data, ""
-    except json.JSONDecodeError as e:
-        return None, f"JSON parse error: {e}"
-    except anthropic.AuthenticationError:
-        return None, "❌ 401 — Invalid API key"
-    except anthropic.BadRequestError as e:
-        return None, f"❌ 400 — Bad Request: {e}"
-    except anthropic.PermissionDeniedError:
-        return None, "❌ 403 — Permission denied for this model"
-    except anthropic.RateLimitError:
-        return None, "❌ 429 — Rate limited. Wait a moment."
-    except anthropic.APIStatusError as e:
-        if e.status_code == 402:
-            return None, "❌ 402 — Add credits at pagegrid.in/dashboard"
-        return None, f"❌ {e.status_code} — {e}"
-    except Exception as e:
-        return None, f"❌ {e}"
+    else:
+        parts.append(
+            f"Continue the {total_pages}-section document on the topic below. "
+            f"Generate sections {page_from}–{page_to} — PART {chunk_idx + 1} of {n_chunks}. "
+            f"You may use generic title/subtitle/intro (they will be replaced). "
+            f"Do NOT repeat content already covered in sections 1–{page_from - 1}. "
+            f"Cover FRESH sub-topics / aspects relevant to sections {page_from}–{page_to}."
+        )
+
+    parts.append(f"TOPIC / TITLE: {topic}")
+
+    # Distribute reference text across chunks so each chunk gets relevant content
+    if ref_text.strip():
+        chunk_ref_len = max(2000, len(ref_text) // n_chunks)
+        ref_start = chunk_idx * chunk_ref_len
+        ref_slice = ref_text[ref_start: ref_start + 6000]
+        if not ref_slice.strip():
+            # Fallback: give last chunk the tail of the text
+            ref_slice = ref_text[-6000:]
+        parts.append(f"\nREFERENCE MATERIAL (extract key info):\n{ref_slice}")
+
+    parts.append(f"\nMEDIUM: {medium}")
+    parts.append(f"STYLE: {style}")
+    parts.append(
+        f"SECTIONS REQUIRED: {chunk_sz}  "
+        f"← Generate EXACTLY {chunk_sz} page object(s) (pages {page_from}–{page_to})."
+    )
+    return "\n".join(parts)
+
+
+# ══════════════════════════════════════════════════════════════
+# STANDARD USER-PROMPT BUILDER  (small docs, ≤ CHUNK_SIZE)
+# ══════════════════════════════════════════════════════════════
+def build_user_prompt(topic: str, ref_text: str, pages: int, medium: str, style: str) -> str:
+    parts = [f"Generate a {pages}-section study document."]
+    parts.append(f"TOPIC / TITLE: {topic}")
+    if ref_text.strip():
+        parts.append(f"\nREFERENCE MATERIAL (extract key info):\n{ref_text[:6000]}")
+    parts.append(f"\nMEDIUM: {medium}")
+    parts.append(f"STYLE: {style}")
+    parts.append(f"SECTIONS REQUIRED: {pages}  ← Generate EXACTLY {pages} page object(s).")
+    return "\n".join(parts)
 
 # ══════════════════════════════════════════════════════════════
 # CHART GENERATORS
@@ -1059,7 +1180,6 @@ def render_html_preview(doc_data: dict) -> str:
                 'height:300px;color:#aaa;font-size:15px;">📄 Preview will appear here after generation</div>')
     parts = ['<div style="font-family:Georgia,serif;padding:0;">']
 
-    # ── Cover ─────────────────────────────────────────────────
     parts.append(f'''
     <div style="background:#1a73e8;border-radius:10px 10px 0 0;padding:14px 20px 10px;
                 text-align:center;border-bottom:3px solid #1557c0;">
@@ -1073,7 +1193,6 @@ def render_html_preview(doc_data: dict) -> str:
       <div style="font-size:9px;color:#7ec8e3;font-style:italic;margin-top:4px;">{doc_data.get("intro","")}</div>
     </div>''')
 
-    # ── Index ─────────────────────────────────────────────────
     pages = doc_data.get("pages", [])
     if pages:
         index_rows = "".join(
@@ -1104,7 +1223,6 @@ def render_html_preview(doc_data: dict) -> str:
           </table>
         </div>''')
 
-    # ── Pages ─────────────────────────────────────────────────
     for pi, page in enumerate(pages):
         parts.append(f'''
         <div style="background:#1a1a2e;border-radius:8px 8px 0 0;
@@ -1270,16 +1388,6 @@ def save_files(doc_data: dict) -> Tuple[bytes, bytes]:
     docx_bytes = generate_docx(doc_data)
     return pdf_bytes, docx_bytes
 
-def build_user_prompt(topic: str, ref_text: str, pages: int, medium: str, style: str) -> str:
-    parts = [f"Generate a {pages}-section study document."]
-    parts.append(f"TOPIC / TITLE: {topic}")
-    if ref_text.strip():
-        parts.append(f"\nREFERENCE MATERIAL (extract key info):\n{ref_text[:6000]}")
-    parts.append(f"\nMEDIUM: {medium}")
-    parts.append(f"STYLE: {style}")
-    parts.append(f"SECTIONS REQUIRED: {pages}  ← Generate EXACTLY {pages} page object(s).")
-    return "\n".join(parts)
-
 # ══════════════════════════════════════════════════════════════
 # STREAMLIT APP
 # ══════════════════════════════════════════════════════════════
@@ -1333,7 +1441,7 @@ def main():
           <div style="font-size:44px;">🎓</div>
           <div style="font-size:16px;font-weight:bold;color:white;margin-top:4px;">SKY Academy AI</div>
           <div style="font-size:9px;color:#555;letter-spacing:1.2px;margin-top:2px;">
-            DOCUMENT GENERATOR v2
+            DOCUMENT GENERATOR v3
           </div>
         </div>""", unsafe_allow_html=True)
         st.divider()
@@ -1360,12 +1468,17 @@ def main():
         )
 
         st.divider()
-        st.markdown("""
+        st.markdown(f"""
         <div style="font-size:10px;color:#666;line-height:1.9;">
         📌 <b>Page count tip:</b><br>
         &nbsp; 1 = Single-page cheatsheet<br>
         &nbsp; 3–5 = Standard notes<br>
-        &nbsp; 10+ = Full chapter guide<br><br>
+        &nbsp; 10+ = Full chapter guide<br>
+        &nbsp; 20–30 = Chunked auto-split ✅<br><br>
+        🔄 <b>Large doc strategy:</b><br>
+        &nbsp; Docs &gt; {CHUNK_SIZE} pages are split into<br>
+        &nbsp; {CHUNK_SIZE}-page chunks and merged<br>
+        &nbsp; automatically. Progress shown live.<br><br>
         🎨 <b>Callout boxes:</b><br>
         &nbsp; 🌟 Most Important Point<br>
         &nbsp; 📝 PYQ Point<br>
@@ -1453,9 +1566,9 @@ def main():
             with c2:
                 n_pages = st.number_input(
                     "📄 Sections",
-                    min_value=1, max_value=30,
+                    min_value=1, max_value=50,
                     value=5, step=1,
-                    help="1 = single-page cheatsheet, 5 = standard notes",
+                    help=f"1–50 pages. Docs >{CHUNK_SIZE} pages are auto-chunked.",
                 )
             with c3:
                 doc_style = st.selectbox("🎨 Style", DOC_STYLES)
@@ -1477,6 +1590,17 @@ def main():
 
             st.markdown("</div>", unsafe_allow_html=True)
 
+            # ── Estimated time banner for large docs ──────────
+            if n_pages > CHUNK_SIZE:
+                n_chunks_est = (n_pages + CHUNK_SIZE - 1) // CHUNK_SIZE
+                est_min = n_chunks_est * 30
+                est_max = n_chunks_est * 75
+                st.info(
+                    f"📑 **Large document mode:** {n_pages} pages → "
+                    f"{n_chunks_est} chunks × {CHUNK_SIZE} pages each. "
+                    f"Estimated time: **{est_min}–{est_max} seconds**."
+                )
+
             gen_disabled = not topic_val.strip() and not ref_text.strip()
             if st.button(
                 "🚀 Generate Document",
@@ -1484,34 +1608,112 @@ def main():
                 type="primary",
                 disabled=gen_disabled,
             ):
-                system_prompt = build_system_prompt(medium, n_pages, doc_style, special_instr)
-                user_prompt   = build_user_prompt(
-                    topic_val or "Document from reference material",
-                    ref_text, n_pages, medium, doc_style,
-                )
                 st.session_state.error_msg = ""
-                with st.spinner("🤖 Generating content… (30–60s for large docs)"):
+                topic_final = topic_val or "Document from reference material"
+
+                # ── Progress widgets (stay visible outside spinner) ──
+                prog_bar    = st.progress(0.0)
+                status_text = st.empty()
+
+                if n_pages <= CHUNK_SIZE:
+                    # ── Single-call path ─────────────────────
+                    status_text.markdown("🤖 **Generating content…** (30–60 s)")
+                    system_prompt = build_system_prompt(medium, n_pages, doc_style, special_instr)
+                    user_prompt   = build_user_prompt(topic_final, ref_text, n_pages, medium, doc_style)
                     data, err = call_ai(
                         user_prompt, system_prompt,
-                        st.session_state.model,
-                        st.session_state.api_key,
+                        st.session_state.model, st.session_state.api_key,
                     )
+                    prog_bar.progress(1.0)
+
+                else:
+                    # ── Chunked path ─────────────────────────
+                    chunk_starts = list(range(0, n_pages, CHUNK_SIZE))
+                    n_chunks     = len(chunk_starts)
+                    all_pages    = []
+                    base_doc     = None
+                    err          = ""
+                    data         = None
+
+                    for ci, start in enumerate(chunk_starts):
+                        end       = min(start + CHUNK_SIZE, n_pages)
+                        chunk_sz  = end - start
+                        page_from = start + 1
+                        page_to   = end
+
+                        prog_bar.progress(ci / n_chunks)
+                        status_text.markdown(
+                            f"🤖 **Chunk {ci+1} / {n_chunks}** — "
+                            f"generating pages {page_from}–{page_to} of {n_pages}…"
+                        )
+
+                        sys_p  = build_system_prompt(medium, chunk_sz, doc_style, special_instr)
+                        usr_p  = build_chunk_user_prompt(
+                            topic_final, ref_text, n_pages,
+                            ci, n_chunks, chunk_sz, page_from, page_to,
+                            medium, doc_style,
+                        )
+                        chunk_data, chunk_err = call_ai(
+                            usr_p, sys_p,
+                            st.session_state.model, st.session_state.api_key,
+                        )
+
+                        if chunk_err:
+                            err = f"❌ Chunk {ci+1}/{n_chunks} failed: {chunk_err}"
+                            break
+
+                        pages_in_chunk = chunk_data.get("pages", [])
+                        if not pages_in_chunk:
+                            err = f"❌ Chunk {ci+1}/{n_chunks} returned 0 pages."
+                            break
+
+                        if ci == 0:
+                            base_doc  = chunk_data
+                            all_pages = list(pages_in_chunk)
+                        else:
+                            all_pages.extend(pages_in_chunk)
+
+                        status_text.markdown(
+                            f"✅ Chunk {ci+1}/{n_chunks} done "
+                            f"({len(all_pages)} pages collected so far)."
+                        )
+
+                    if not err:
+                        if base_doc is None:
+                            err = "❌ No data generated."
+                        else:
+                            # Fix page numbers & merge
+                            for i, p in enumerate(all_pages):
+                                p["page_num"] = i + 1
+                            base_doc["pages"] = all_pages
+                            data = base_doc
+
+                    prog_bar.progress(1.0)
+
+                # ── Render ───────────────────────────────────
                 if err:
+                    prog_bar.empty()
+                    status_text.empty()
                     st.session_state.error_msg = err
                     st.error(err)
                 else:
-                    with st.spinner("🎨 Rendering PDF & DOCX…"):
-                        try:
-                            pdf_b, docx_b = save_files(data)
-                            st.session_state.doc_data   = data
-                            st.session_state.pdf_bytes  = pdf_b
-                            st.session_state.docx_bytes = docx_b
-                            st.session_state.doc_title  = data.get("title", "document")
-                            st.success("✅ Document generated!")
-                            st.rerun()
-                        except Exception as e:
-                            st.session_state.error_msg = traceback.format_exc()
-                            st.error(f"Render error: {e}")
+                    status_text.markdown("🎨 **Rendering PDF & DOCX…**")
+                    try:
+                        pdf_b, docx_b = save_files(data)
+                        st.session_state.doc_data   = data
+                        st.session_state.pdf_bytes  = pdf_b
+                        st.session_state.docx_bytes = docx_b
+                        st.session_state.doc_title  = data.get("title", "document")
+                        prog_bar.empty()
+                        status_text.empty()
+                        actual_pages = len(data.get("pages", []))
+                        st.success(f"✅ Document generated! ({actual_pages} sections)")
+                        st.rerun()
+                    except Exception as e:
+                        prog_bar.empty()
+                        status_text.empty()
+                        st.session_state.error_msg = traceback.format_exc()
+                        st.error(f"Render error: {e}")
 
         # ── Regenerate specific page ──────────────────────────
         if st.session_state.doc_data:
